@@ -20,6 +20,25 @@ const wss = new WebSocketServer({ noServer: true });
 const PORT = process.env.PORT || 3001;
 const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || 'https://aurora-backend-uh5v.onrender.com').replace(/\/$/, '');
 
+function detectAudioContentType(chunk) {
+  if (chunk.length >= 8 && chunk.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return 'audio/mp4';
+  }
+  if (chunk.length >= 4 && chunk.subarray(0, 4).toString('hex') === '1a45dfa3') {
+    return 'audio/webm';
+  }
+  if (chunk.length >= 4 && chunk.subarray(0, 4).toString('ascii') === 'OggS') {
+    return 'audio/ogg';
+  }
+  if (chunk.length >= 3 && chunk.subarray(0, 3).toString('ascii') === 'ID3') {
+    return 'audio/mpeg';
+  }
+  if (chunk.length >= 2 && chunk[0] === 0xff && (chunk[1] & 0xe0) === 0xe0) {
+    return 'audio/mpeg';
+  }
+  return 'application/octet-stream';
+}
+
 // Keep track of rooms
 // Room structure: {
 //   [code]: {
@@ -181,13 +200,6 @@ app.get('/api/stream', async (req, res) => {
   }
 
   try {
-    // Keep the streamed container and response MIME type aligned. The
-    // m4a format is supported by all target browsers and avoids labelling
-    // WebM/Opus bytes as MP3, which makes an HTMLAudioElement go silent.
-    res.setHeader('Content-Type', 'audio/mp4');
-    res.setHeader('Transfer-Encoding', 'chunked');
-    res.setHeader('Accept-Ranges', 'none');
-
     // Check for local cookies file dynamically (for bypasses)
     const cookiesPath = path.join(__dirname, 'cookies.txt');
     const rootCookiesPath = path.join(__dirname, '../cookies.txt');
@@ -197,15 +209,19 @@ app.get('/api/stream', async (req, res) => {
       : {};
 
     const subprocess = youtubedl.exec(videoUrl, {
-      format: 'bestaudio[ext=m4a]/140',
+      format: 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
       output: '-',
       noCheckCertificate: true,
       jsRuntimes: 'node',
+      noPlaylist: true,
+      extractorArgs: 'youtube:player_client=tv,android,web',
       ...cookiesOption
     });
 
     let streamFinished = false;
     let clientDisconnected = false;
+    let audioStarted = false;
+    let stderrOutput = '';
     let forceKillTimer;
 
     // youtube-dl-exec is both a ChildProcess and a thenable. Always consume
@@ -213,10 +229,29 @@ app.get('/api/stream', async (req, res) => {
     // SIGTERM and must not become an unhandled promise rejection.
     void subprocess.catch(() => undefined);
 
-    subprocess.stdout.pipe(res);
+    subprocess.stdout.on('data', (chunk) => {
+      if (!audioStarted) {
+        audioStarted = true;
+        res.setHeader('Content-Type', detectAudioContentType(chunk));
+        res.setHeader('Transfer-Encoding', 'chunked');
+        res.setHeader('Accept-Ranges', 'none');
+      }
+
+      if (!res.destroyed && !res.writableEnded && !res.write(chunk)) {
+        subprocess.stdout.pause();
+        res.once('drain', () => subprocess.stdout.resume());
+      }
+    });
+
+    subprocess.stdout.on('end', () => {
+      if (audioStarted && !res.destroyed && !res.writableEnded) {
+        res.end();
+      }
+    });
 
     subprocess.stderr.on('data', (data) => {
       const msg = data.toString();
+      stderrOutput = `${stderrOutput}${msg}`.slice(-8000);
       if (msg.includes('ERROR')) {
         console.error('yt-dlp stderr error:', msg.trim());
       }
@@ -241,12 +276,19 @@ app.get('/api/stream', async (req, res) => {
 
       if (code !== 0) {
         const details = signal ? `terminated by ${signal}` : `exited with code ${code}`;
-        console.error(`yt-dlp ${details}`);
+        console.error(`yt-dlp ${details}${stderrOutput.trim() ? `: ${stderrOutput.trim()}` : ''}`);
         if (!res.headersSent && !res.destroyed) {
           res.status(502).send('Unable to read YouTube audio');
+        } else if (!audioStarted) {
+          // The process error handler may already have sent the 502 body.
+          // Do not destroy that response and turn it back into an empty 200.
+          return;
         } else if (!res.destroyed) {
           res.destroy(new Error(`yt-dlp ${details}`));
         }
+      } else if (!audioStarted && !res.headersSent && !res.destroyed) {
+        console.error('yt-dlp returned no audio data');
+        res.status(502).json({ error: 'YouTube returned no playable audio' });
       }
     });
 
