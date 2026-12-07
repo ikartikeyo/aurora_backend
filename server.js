@@ -18,6 +18,7 @@ const server = createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 
 const PORT = process.env.PORT || 3001;
+const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || 'https://aurora-backend-uh5v.onrender.com').replace(/\/$/, '');
 
 // Keep track of rooms
 // Room structure: {
@@ -72,7 +73,7 @@ app.get('/api/search', async (req, res) => {
 
   try {
     const results = await yts(q.toString());
-    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    const baseUrl = PUBLIC_BACKEND_URL;
     const videos = results.videos.slice(0, 10).map(v => ({
       url: `${baseUrl}/api/stream?url=${encodeURIComponent(v.url)}`,
       title: v.title,
@@ -128,7 +129,7 @@ app.get('/api/spotify', async (req, res) => {
 
     // Return top 5 results as stream URLs (via /api/stream proxy) so AudioEngine handles playback
     // This ensures BT speaker (btAudio) also plays — YouTube iframe bypasses AudioEngine entirely
-    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    const baseUrl = PUBLIC_BACKEND_URL;
     const videos = searchResults.videos.slice(0, 5).map(v => ({
       url: `${baseUrl}/api/stream?url=${encodeURIComponent(v.url)}`,
       title: v.title,
