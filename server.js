@@ -180,7 +180,10 @@ app.get('/api/stream', async (req, res) => {
   }
 
   try {
-    res.setHeader('Content-Type', 'audio/mpeg');
+    // Keep the streamed container and response MIME type aligned. The
+    // m4a format is supported by all target browsers and avoids labelling
+    // WebM/Opus bytes as MP3, which makes an HTMLAudioElement go silent.
+    res.setHeader('Content-Type', 'audio/mp4');
     res.setHeader('Transfer-Encoding', 'chunked');
     res.setHeader('Accept-Ranges', 'none');
 
@@ -193,7 +196,7 @@ app.get('/api/stream', async (req, res) => {
       : {};
 
     const subprocess = youtubedl.exec(videoUrl, {
-      format: 'bestaudio/best',
+      format: 'bestaudio[ext=m4a]/140',
       output: '-',
       noCheckCertificate: true,
       jsRuntimes: 'node',
