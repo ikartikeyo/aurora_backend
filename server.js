@@ -209,7 +209,10 @@ app.get('/api/stream', async (req, res) => {
       : {};
 
     const subprocess = youtubedl.exec(videoUrl, {
-      format: 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio',
+      // Let yt-dlp choose the best available audio container. The response
+      // MIME type is detected from the first bytes below, so this also works
+      // when YouTube only exposes WebM/Opus instead of M4A.
+      format: 'bestaudio/best',
       output: '-',
       noCheckCertificate: true,
       jsRuntimes: 'node',
