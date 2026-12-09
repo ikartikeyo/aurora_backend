@@ -214,7 +214,6 @@ app.get('/api/stream', async (req, res) => {
       // when YouTube only exposes WebM/Opus instead of M4A.
       format: 'bestaudio/best',
       output: '-',
-      noCheckCertificate: true,
       jsRuntimes: 'node',
       noPlaylist: true,
       ...cookiesOption
