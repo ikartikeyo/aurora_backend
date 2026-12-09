@@ -19,6 +19,8 @@ const wss = new WebSocketServer({ noServer: true });
 
 const PORT = process.env.PORT || 3001;
 const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || 'https://aurora-backend-uh5v.onrender.com').replace(/\/$/, '');
+const YTDLP_JS_RUNTIME = process.env.YT_DLP_JS_RUNTIME || 'node';
+const YTDLP_REMOTE_COMPONENTS = process.env.YT_DLP_REMOTE_COMPONENTS || 'ejs:github';
 
 function detectAudioContentType(chunk) {
   if (chunk.length >= 8 && chunk.subarray(4, 8).toString('ascii') === 'ftyp') {
@@ -209,12 +211,19 @@ app.get('/api/stream', async (req, res) => {
       : {};
 
     const subprocess = youtubedl.exec(videoUrl, {
-      // Let yt-dlp choose the best available audio container. The response
-      // MIME type is detected from the first bytes below, so this also works
-      // when YouTube only exposes WebM/Opus instead of M4A.
-      format: 'bestaudio/best',
+      // YouTube now uses an external JS challenge solver for many clients.
+      // Render already provides Node, so explicitly enable it and allow the
+      // official EJS scripts to be fetched when they are not bundled in the
+      // yt-dlp binary. Without this, yt-dlp exits before writing any audio
+      // and this endpoint incorrectly looks like a browser media failure.
+      jsRuntimes: YTDLP_JS_RUNTIME,
+      remoteComponents: YTDLP_REMOTE_COMPONENTS,
+
+      // Never fall back to a video-only format: this endpoint is consumed by
+      // an HTMLAudioElement and must receive an audio-capable container.
+      // Prefer M4A for broad browser support, then WebM/Opus.
+      format: 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[acodec!=none]/best[acodec!=none]',
       output: '-',
-      jsRuntimes: 'node',
       noPlaylist: true,
       ...cookiesOption
     });
