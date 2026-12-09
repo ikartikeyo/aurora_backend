@@ -217,7 +217,6 @@ app.get('/api/stream', async (req, res) => {
       noCheckCertificate: true,
       jsRuntimes: 'node',
       noPlaylist: true,
-      extractorArgs: 'youtube:player_client=tv,android,web',
       ...cookiesOption
     });
 
