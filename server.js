@@ -3,11 +3,12 @@ import { createServer } from 'http';
 import { WebSocketServer } from 'ws';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import youtubedl from 'youtube-dl-exec';
 import yts from 'yt-search';
 import axios from 'axios';
 import cors from 'cors';
 import fs from 'fs';
+import Innertube, { Platform, UniversalCache } from 'youtubei.js';
+import Jinter from 'jintr';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,26 +20,120 @@ const wss = new WebSocketServer({ noServer: true });
 
 const PORT = process.env.PORT || 3001;
 const PUBLIC_BACKEND_URL = (process.env.PUBLIC_BACKEND_URL || 'https://aurora-backend-uh5v.onrender.com').replace(/\/$/, '');
-const YTDLP_JS_RUNTIME = process.env.YT_DLP_JS_RUNTIME || 'node';
-const YTDLP_REMOTE_COMPONENTS = process.env.YT_DLP_REMOTE_COMPONENTS || 'ejs:github';
+const YOUTUBE_CLIENT_TYPE = 'ANDROID_VR';
+const STREAM_CACHE_TTL_MS = 5 * 60 * 1000;
 
-function detectAudioContentType(chunk) {
-  if (chunk.length >= 8 && chunk.subarray(4, 8).toString('ascii') === 'ftyp') {
-    return 'audio/mp4';
+// youtubei.js needs a JavaScript interpreter for YouTube's signed URLs. Jinter
+// evaluates only the extracted player functions and does not expose Node's
+// globals, filesystem, or process APIs to the downloaded player script.
+Platform.shim.eval = async (data, env) => {
+  const interpreter = new Jinter();
+  const exported = interpreter.evaluate(data.output) || {};
+  const result = {};
+
+  if (typeof env.sig === 'string' && typeof exported.sigFunction === 'function') {
+    result.sig = exported.sigFunction(env.sig);
   }
-  if (chunk.length >= 4 && chunk.subarray(0, 4).toString('hex') === '1a45dfa3') {
-    return 'audio/webm';
+  if (typeof env.n === 'string' && typeof exported.nFunction === 'function') {
+    result.n = exported.nFunction(env.n);
   }
-  if (chunk.length >= 4 && chunk.subarray(0, 4).toString('ascii') === 'OggS') {
-    return 'audio/ogg';
+
+  return result;
+};
+
+let youtubeClientPromise;
+const streamUrlCache = new Map();
+
+function getYoutubeClient() {
+  if (!youtubeClientPromise) {
+    youtubeClientPromise = Innertube.create({
+      cache: new UniversalCache(true),
+      client_type: YOUTUBE_CLIENT_TYPE,
+      enable_session_cache: true
+    }).catch((error) => {
+      youtubeClientPromise = undefined;
+      throw error;
+    });
   }
-  if (chunk.length >= 3 && chunk.subarray(0, 3).toString('ascii') === 'ID3') {
-    return 'audio/mpeg';
+  return youtubeClientPromise;
+}
+
+function extractYouTubeVideoId(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
   }
-  if (chunk.length >= 2 && chunk[0] === 0xff && (chunk[1] & 0xe0) === 0xe0) {
-    return 'audio/mpeg';
+
+  const hostname = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  let videoId = null;
+
+  if (hostname === 'youtu.be') {
+    videoId = parsed.pathname.split('/').filter(Boolean)[0] || null;
+  } else if (hostname === 'youtube.com' || hostname === 'm.youtube.com' || hostname === 'music.youtube.com') {
+    if (parsed.pathname === '/watch') {
+      videoId = parsed.searchParams.get('v');
+    } else if (/^\/(shorts|live|embed)\//.test(parsed.pathname)) {
+      videoId = parsed.pathname.split('/').filter(Boolean)[1] || null;
+    }
   }
-  return 'application/octet-stream';
+
+  return videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId) ? videoId : null;
+}
+
+function isSafePublicUrl(value) {
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')) return false;
+  if (hostname === '127.0.0.1' || hostname === '::1' || hostname === '0.0.0.0') return false;
+  if (/^(10|127)\./.test(hostname)) return false;
+  if (/^192\.168\./.test(hostname) || /^169\.254\./.test(hostname)) return false;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)) return false;
+  if (hostname.endsWith('.internal') || hostname.endsWith('.local')) return false;
+  return true;
+}
+
+async function resolveYouTubeAudio(videoId) {
+  const cached = streamUrlCache.get(videoId);
+  if (cached && cached.expiresAt > Date.now()) return cached;
+
+  const client = await getYoutubeClient();
+  let format;
+  try {
+    format = await client.getStreamingData(videoId, {
+      type: 'audio',
+      format: 'mp4',
+      quality: 'best'
+    });
+  } catch {
+    // A small number of uploads expose only WebM/Opus audio.
+    format = await client.getStreamingData(videoId, {
+      type: 'audio',
+      format: 'any',
+      quality: 'best'
+    });
+  }
+
+  if (!format?.url || !format.has_audio || format.has_video) {
+    throw new Error('YouTube did not return a playable audio format');
+  }
+
+  const resolved = {
+    url: format.url,
+    contentType: format.mime_type.split(';')[0] || 'audio/mp4',
+    contentLength: format.content_length,
+    expiresAt: Date.now() + STREAM_CACHE_TTL_MS
+  };
+  streamUrlCache.set(videoId, resolved);
+  return resolved;
 }
 
 // Keep track of rooms
@@ -170,163 +265,94 @@ app.get('/api/stream', async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'URL is required' });
 
-  const videoUrl = url.toString();
-  const ytRegex = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\/.+$/;
+  const sourceUrl = url.toString();
+  const videoId = extractYouTubeVideoId(sourceUrl);
 
-  // Handle direct audio links (Proxying via Axios stream to prevent CORS blocking)
-  if (!ytRegex.test(videoUrl)) {
-    if (videoUrl.startsWith('http://') || videoUrl.startsWith('https://')) {
-      try {
-        console.log('Proxying direct audio stream:', videoUrl);
-        const response = await axios({
-          method: 'get',
-          url: videoUrl,
-          responseType: 'stream',
-          headers: {
-            'User-Agent': 'Mozilla/5.0'
-          }
-        });
-        res.setHeader('Content-Type', response.headers['content-type'] || 'audio/mpeg');
-        if (response.headers['content-length']) {
-          res.setHeader('Content-Length', response.headers['content-length']);
+  if (!videoId) {
+    if (!isSafePublicUrl(sourceUrl)) {
+      return res.status(400).json({ error: 'Only public HTTPS media URLs are supported' });
+    }
+
+    try {
+      const response = await axios({
+        method: 'get',
+        url: sourceUrl,
+        responseType: 'stream',
+        maxRedirects: 0,
+        validateStatus: status => status >= 200 && status < 300,
+        headers: {
+          'Accept': 'audio/*,*/*;q=0.8',
+          'User-Agent': 'Mozilla/5.0',
+          ...(req.headers.range ? { Range: req.headers.range } : {})
         }
-        response.data.pipe(res);
-        return;
-      } catch (err) {
-        console.error('Direct audio stream proxy error:', err.message);
-        return res.status(500).json({ error: 'Failed to proxy direct audio link: ' + err.message });
-      }
-    } else {
-      return res.status(400).json({ error: 'Invalid stream URL' });
+      });
+
+      res.status(response.status);
+      res.setHeader('Content-Type', response.headers['content-type'] || 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (response.headers['content-length']) res.setHeader('Content-Length', response.headers['content-length']);
+      if (response.headers['content-range']) res.setHeader('Content-Range', response.headers['content-range']);
+      if (response.headers['accept-ranges']) res.setHeader('Accept-Ranges', response.headers['accept-ranges']);
+
+      res.on('close', () => response.data.destroy());
+      response.data.on('error', error => {
+        if (!res.destroyed) res.destroy(error);
+      });
+      response.data.pipe(res);
+      return;
+    } catch (error) {
+      console.error('Direct audio stream proxy error:', error.message);
+      return res.status(502).json({ error: 'Unable to read the external audio stream' });
     }
   }
 
   try {
-    // Check for local cookies file dynamically (for bypasses)
-    const cookiesPath = path.join(__dirname, 'cookies.txt');
-    const rootCookiesPath = path.join(__dirname, '../cookies.txt');
-    const hasCookies = fs.existsSync(cookiesPath) || fs.existsSync(rootCookiesPath);
-    const cookiesOption = hasCookies 
-      ? { cookies: fs.existsSync(cookiesPath) ? cookiesPath : rootCookiesPath } 
-      : {};
+    let resolved = await resolveYouTubeAudio(videoId);
+    let response;
 
-    const subprocess = youtubedl.exec(videoUrl, {
-      // YouTube now uses an external JS challenge solver for many clients.
-      // Render already provides Node, so explicitly enable it and allow the
-      // official EJS scripts to be fetched when they are not bundled in the
-      // yt-dlp binary. Without this, yt-dlp exits before writing any audio
-      // and this endpoint incorrectly looks like a browser media failure.
-      jsRuntimes: YTDLP_JS_RUNTIME,
-      remoteComponents: YTDLP_REMOTE_COMPONENTS,
-
-      // Never fall back to a video-only format: this endpoint is consumed by
-      // an HTMLAudioElement and must receive an audio-capable container.
-      // Prefer M4A for broad browser support, then WebM/Opus.
-      format: 'bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio[acodec!=none]/best[acodec!=none]',
-      output: '-',
-      noPlaylist: true,
-      ...cookiesOption
-    });
-
-    let streamFinished = false;
-    let clientDisconnected = false;
-    let audioStarted = false;
-    let stderrOutput = '';
-    let forceKillTimer;
-
-    // youtube-dl-exec is both a ChildProcess and a thenable. Always consume
-    // the thenable rejection; a client abort normally ends yt-dlp with
-    // SIGTERM and must not become an unhandled promise rejection.
-    void subprocess.catch(() => undefined);
-
-    subprocess.stdout.on('data', (chunk) => {
-      if (!audioStarted) {
-        audioStarted = true;
-        res.setHeader('Content-Type', detectAudioContentType(chunk));
-        res.setHeader('Transfer-Encoding', 'chunked');
-        res.setHeader('Accept-Ranges', 'none');
-      }
-
-      if (!res.destroyed && !res.writableEnded && !res.write(chunk)) {
-        subprocess.stdout.pause();
-        res.once('drain', () => subprocess.stdout.resume());
+    const requestUpstream = () => axios({
+      method: 'get',
+      url: resolved.url,
+      responseType: 'stream',
+      maxRedirects: 0,
+      validateStatus: status => status >= 200 && status < 300,
+      headers: {
+        'Accept': 'audio/mp4,audio/webm,audio/*;q=0.8',
+        'User-Agent': 'Mozilla/5.0',
+        ...(req.headers.range ? { Range: req.headers.range } : {})
       }
     });
 
-    subprocess.stdout.on('end', () => {
-      if (audioStarted && !res.destroyed && !res.writableEnded) {
-        res.end();
+    try {
+      response = await requestUpstream();
+    } catch (error) {
+      if ([401, 403, 410].includes(error.response?.status)) {
+        streamUrlCache.delete(videoId);
+        resolved = await resolveYouTubeAudio(videoId);
+        response = await requestUpstream();
+      } else {
+        throw error;
       }
+    }
+
+    res.status(response.status);
+    res.setHeader('Content-Type', resolved.contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', response.headers['accept-ranges'] || 'bytes');
+    if (response.headers['content-length']) res.setHeader('Content-Length', response.headers['content-length']);
+    if (response.headers['content-range']) res.setHeader('Content-Range', response.headers['content-range']);
+
+    res.on('close', () => response.data.destroy());
+    response.data.on('error', error => {
+      if (!res.destroyed) res.destroy(error);
     });
-
-    subprocess.stderr.on('data', (data) => {
-      const msg = data.toString();
-      stderrOutput = `${stderrOutput}${msg}`.slice(-8000);
-      if (msg.includes('ERROR')) {
-        console.error('yt-dlp stderr error:', msg.trim());
-      }
-    });
-
-    subprocess.on('error', (err) => {
-      // SIGTERM after the response was closed is our intentional cleanup.
-      if (clientDisconnected || streamFinished) return;
-
-      console.error('yt-dlp process error:', err.message);
-      if (!res.headersSent) {
-        res.status(502).send('Unable to read YouTube audio');
-      } else if (!res.destroyed) {
-        res.destroy(err);
-      }
-    });
-
-    subprocess.on('close', (code, signal) => {
-      if (forceKillTimer) clearTimeout(forceKillTimer);
-
-      if (clientDisconnected || streamFinished) return;
-
-      if (code !== 0) {
-        const details = signal ? `terminated by ${signal}` : `exited with code ${code}`;
-        console.error(`yt-dlp ${details}${stderrOutput.trim() ? `: ${stderrOutput.trim()}` : ''}`);
-        if (!res.headersSent && !res.destroyed) {
-          res.status(502).send('Unable to read YouTube audio');
-        } else if (!audioStarted) {
-          // The process error handler may already have sent the 502 body.
-          // Do not destroy that response and turn it back into an empty 200.
-          return;
-        } else if (!res.destroyed) {
-          res.destroy(new Error(`yt-dlp ${details}`));
-        }
-      } else if (!audioStarted && !res.headersSent && !res.destroyed) {
-        console.error('yt-dlp returned no audio data');
-        res.status(502).json({ error: 'YouTube returned no playable audio' });
-      }
-    });
-
-    // The request's `close` event can fire while a response is still being
-    // prepared. Use the response lifecycle instead, otherwise a normal
-    // request transition can kill a healthy yt-dlp process prematurely.
-    res.on('close', () => {
-      if (res.writableFinished || streamFinished) return;
-
-      clientDisconnected = true;
-      if (subprocess.exitCode === null && subprocess.signalCode === null) {
-        subprocess.kill('SIGTERM');
-        forceKillTimer = setTimeout(() => {
-          if (subprocess.exitCode === null && subprocess.signalCode === null) {
-            subprocess.kill('SIGKILL');
-          }
-        }, 5000);
-        forceKillTimer.unref?.();
-      }
-    });
-
-    res.on('finish', () => {
-      streamFinished = true;
-    });
+    response.data.pipe(res);
   } catch (error) {
-    console.error('Stream error:', error);
+    console.error(`YouTube audio stream error for ${videoId}:`, error.message);
     if (!res.headersSent) {
-      res.status(500).json({ error: 'Failed to stream audio' });
+      res.status(502).json({ error: 'Unable to resolve a playable YouTube audio stream' });
     }
   }
 });
